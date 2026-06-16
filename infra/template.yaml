@@ -1,0 +1,307 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  AWS SAM Template para o pipeline serverless de ingestão de dados.
+  Este template provisiona o Bucket S3 (Data Lake Raw), as 4 funções Lambda,
+  agendamentos via EventBridge, monitoramento com CloudWatch Alarms e alertas SNS.
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Ambiente de implantação do sistema.
+
+  BucketName:
+    Type: String
+    Default: data-lake-raw-cliente-demonstracao
+    Description: Nome do Bucket S3 de destino dos dados brutos (Raw Zone).
+
+  BaseUrl:
+    Type: String
+    Description: URL Base do endpoint da API de parceiros (ex: API Genérica).
+    Default: https://api.exemplo.com.br
+
+  ApiKey:
+    Type: String
+    NoEcho: true
+    Description: API Key para autenticação nas chamadas HTTP.
+
+  ApiToken:
+    Type: String
+    NoEcho: true
+    Description: API Token para autenticação nas chamadas HTTP.
+
+  ClienteId:
+    Type: String
+    Description: ID único do cliente para a integração.
+
+  NotificationEmail:
+    Type: String
+    Description: Endereço de e-mail para receber as notificações de erro dos alarmes.
+
+Globals:
+  Function:
+    Timeout: 120
+    MemorySize: 256
+    Runtime: python3.12
+    # Pasta raiz do código em relação a este arquivo
+    CodeUri: ../src/
+    Environment:
+      Variables:
+        BASE_URL: !Ref BaseUrl
+        X_API_KEY: !Ref ApiKey
+        X_API_TOKEN: !Ref ApiToken
+        X_CLIENTE_ID: !Ref ClienteId
+        BUCKET_NAME: !Ref DataLakeBucket
+
+Resources:
+  # =========================================================================
+  # 1. ARMAZENAMENTO (AWS S3)
+  # =========================================================================
+  DataLakeBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${BucketName}-${Environment}"
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # =========================================================================
+  # 2. MONITORAMENTO E ALERTAS (SNS & CLOUDWATCH)
+  # =========================================================================
+  AlertsSNSTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "pipeline-ingestao-alertas-${Environment}"
+      Subscription:
+        - Endpoint: !Ref NotificationEmail
+          Protocol: email
+
+  # =========================================================================
+  # 3. FUNÇÕES LAMBDA E GATILHOS (EVENTBRIDGE)
+  # =========================================================================
+  
+  # Função de Ingestão de Vendas
+  VendasFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "ingestao-vendas-${Environment}"
+      Handler: handlers.vendas.lambda_handler
+      Description: Ingestão diária de dados de vendas do dia anterior.
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Sub "${BucketName}-${Environment}"
+
+  # Função de Ingestão de Estoque
+  EstoqueFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "ingestao-estoque-${Environment}"
+      Handler: handlers.estoque.lambda_handler
+      Description: Ingestão diária consolidada de estoque por loja cadastrada.
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Sub "${BucketName}-${Environment}"
+
+  # Função de Ingestão de Pagamentos de Vendas
+  PagamentosVendasFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "ingestao-pagamento-vendas-${Environment}"
+      Handler: handlers.pagamentos_vendas.lambda_handler
+      Description: Ingestão diária de dados de pagamentos do dia anterior.
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Sub "${BucketName}-${Environment}"
+
+  # Função de Ingestão de Detalhes de Vendas
+  DetalhesVendasFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "ingestao-detalhes-vendas-${Environment}"
+      Handler: handlers.detalhes_vendas.lambda_handler
+      Description: Ingestão diária de detalhes das vendas do dia anterior.
+      Policies:
+        - S3CrudPolicy:
+            BucketName: !Sub "${BucketName}-${Environment}"
+
+  # =========================================================================
+  # 4. ALARMES DE ERRO (CLOUDWATCH)
+  # =========================================================================
+  VendasErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "erro-ingestao-vendas-${Environment}"
+      AlarmDescription: "Alerta de erro crítico definitivo na ingestão de vendas."
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref VendasFunction
+      Statistic: Sum
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      EvaluationPeriods: 1
+      Period: 60
+      TreatMissingData: missing
+      AlarmActions:
+        - !Ref AlertsSNSTopic
+
+  EstoqueErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "erro-ingestao-estoque-${Environment}"
+      AlarmDescription: "Alerta de erro crítico definitivo na ingestão de estoque."
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref EstoqueFunction
+      Statistic: Sum
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      EvaluationPeriods: 1
+      Period: 60
+      TreatMissingData: missing
+      AlarmActions:
+        - !Ref AlertsSNSTopic
+
+  PagamentosErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "erro-ingestao-pagamentos-vendas-${Environment}"
+      AlarmDescription: "Alerta de erro crítico definitivo na ingestão de pagamentos."
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref PagamentosVendasFunction
+      Statistic: Sum
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      EvaluationPeriods: 1
+      Period: 60
+      TreatMissingData: missing
+      AlarmActions:
+        - !Ref AlertsSNSTopic
+
+  DetalhesErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "erro-ingestao-detalhes-vendas-${Environment}"
+      AlarmDescription: "Alerta de erro crítico definitivo na ingestão de detalhes de vendas."
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DetalhesVendasFunction
+      Statistic: Sum
+      ComparisonOperator: GreaterThanThreshold
+      Threshold: 0
+      EvaluationPeriods: 1
+      Period: 60
+      TreatMissingData: missing
+      AlarmActions:
+        - !Ref AlertsSNSTopic
+
+  # =========================================================================
+  # 5. DISPARADORES DE AGENDAMENTO (EVENTBRIDGE SCHEDULER)
+  # =========================================================================
+  SchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: InvokeLambdaPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource:
+                  - !GetAtt VendasFunction.Arn
+                  - !GetAtt EstoqueFunction.Arn
+                  - !GetAtt PagamentosVendasFunction.Arn
+                  - !GetAtt DetalhesVendasFunction.Arn
+
+  VendasSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "pipeline-agendamento-diario-vendas-${Environment}"
+      Description: "Disparador diário de extração de vendas do dia anterior."
+      ScheduleExpression: "cron(30 9 * * ? *)"
+      ScheduleExpressionTimezone: America/Sao_Paulo
+      FlexibleTimeWindow:
+        Mode: "FLEXIBLE"
+        MaximumWindowInMinutes: 10
+      State: ENABLED
+      Target:
+        Arn: !GetAtt VendasFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+
+  EstoqueSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "pipeline-agendamento-diario-estoque-${Environment}"
+      Description: "Disparador diário de extração de estoque consolidado."
+      ScheduleExpression: "cron(30 7 * * ? *)"
+      ScheduleExpressionTimezone: America/Sao_Paulo
+      FlexibleTimeWindow:
+        Mode: "FLEXIBLE"
+        MaximumWindowInMinutes: 10
+      State: ENABLED
+      Target:
+        Arn: !GetAtt EstoqueFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+
+  PagamentosVendasSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "pipeline-agendamento-diario-pagamentos-${Environment}"
+      Description: "Disparador diário de extração de pagamentos do dia anterior."
+      ScheduleExpression: "cron(30 9 * * ? *)"
+      ScheduleExpressionTimezone: America/Sao_Paulo
+      FlexibleTimeWindow:
+        Mode: "FLEXIBLE"
+        MaximumWindowInMinutes: 10
+      State: ENABLED
+      Target:
+        Arn: !GetAtt PagamentosVendasFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+
+  DetalhesVendasSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub "pipeline-agendamento-diario-detalhes-${Environment}"
+      Description: "Disparador diário de extração de detalhes de vendas do dia anterior."
+      ScheduleExpression: "cron(40 9 * * ? *)"
+      ScheduleExpressionTimezone: America/Sao_Paulo
+      FlexibleTimeWindow:
+        Mode: "FLEXIBLE"
+        MaximumWindowInMinutes: 10
+      State: ENABLED
+      Target:
+        Arn: !GetAtt DetalhesVendasFunction.Arn
+        RoleArn: !GetAtt SchedulerRole.Arn
+
+Outputs:
+  DataLakeBucketArn:
+    Value: !GetAtt DataLakeBucket.Arn
+    Description: ARN do Bucket S3 Data Lake (Raw Zone)
+  
+  AlertsSNSTopicArn:
+    Value: !Ref AlertsSNSTopic
+    Description: ARN do canal de alertas SNS
